@@ -13,6 +13,43 @@ import type {
 
 const codeVerifierStorageKey = 'PKCE_code_verifier'
 const stateStorageKey = 'ROCP_auth_state'
+const transactionStorageKey = 'ROCP_auth_transaction'
+
+// Transaction data structure for atomic storage
+interface OAuthTransaction {
+  codeVerifier: string
+  nonce?: string
+  createdAt: number
+  state: string
+}
+
+// Cleanup expired transactions
+export function cleanupExpiredTransactions(config: TInternalConfig): void {
+  const storage = config.storage === 'session' ? sessionStorage : localStorage
+  const expiryMs = 15 * 60 * 1000 // 15 minutes
+  const now = Date.now()
+  
+  const transactionPrefix = `${config.storageKeyPrefix}${transactionStorageKey}-`
+  
+  Object.keys(storage)
+    .filter(key => key.startsWith(transactionPrefix))
+    .forEach(key => {
+      try {
+        const transactionData = storage.getItem(key)
+        if (transactionData) {
+          const transaction: OAuthTransaction = JSON.parse(transactionData)
+          if (now - transaction.createdAt > expiryMs) {
+            storage.removeItem(key)
+            console.debug(`[react-oauth2-code-pkce] Cleaned up expired transaction for state=${transaction.state}`)
+          }
+        }
+      } catch (error) {
+        // Remove corrupted transaction data
+        storage.removeItem(key)
+        console.warn(`[react-oauth2-code-pkce] Removed corrupted transaction data: ${key}`)
+      }
+    })
+}
 
 export async function redirectToLogin(
   config: TInternalConfig,
@@ -23,11 +60,25 @@ export async function redirectToLogin(
   const storage = config.storage === 'session' ? sessionStorage : localStorage
   const navigationMethod = method === 'replace' ? 'replace' : 'assign'
 
+  // Clean up expired transactions before starting new flow
+  cleanupExpiredTransactions(config)
+
   // Create and store a random string in storage, used as the 'code_verifier'
   const codeVerifier = generateRandomString(96)
-  // Prefix the code verifier key name to prevent multi-application collisions
-  const codeVerifierStorageKeyName = config.storageKeyPrefix + codeVerifierStorageKey
-  storage.setItem(codeVerifierStorageKeyName, codeVerifier)
+  
+  // Generate state if not provided
+  const state = customState ?? config.state ?? generateRandomString(32)
+  
+  // Create atomic transaction object
+  const transaction: OAuthTransaction = {
+    codeVerifier,
+    createdAt: Date.now(),
+    state,
+  }
+
+  // Store transaction with state-scoped key
+  const transactionKey = `${config.storageKeyPrefix}${transactionStorageKey}-${state}`
+  storage.setItem(transactionKey, JSON.stringify(transaction))
 
   // Hash and Base64URL encode the code_verifier, used as the 'code_challenge'
   return generateCodeChallenge(codeVerifier).then((codeChallenge) => {
@@ -46,12 +97,8 @@ export async function redirectToLogin(
       params.append('scope', config.scope)
     }
 
-    storage.removeItem(stateStorageKey)
-    const state = customState ?? config.state
-    if (state) {
-      storage.setItem(stateStorageKey, state)
-      params.append('state', state)
-    }
+    // Always include state parameter
+    params.append('state', state)
 
     const loginUrl = `${config.authorizationEndpoint}?${params.toString()}`
 
@@ -101,16 +148,42 @@ export const fetchTokens = (config: TInternalConfig): Promise<TTokenResponse> =>
   */
   const urlParams = new URLSearchParams(window.location.search)
   const authCode = urlParams.get('code')
-  // Prefix the code verifier key name to prevent multi-application collisions
-  const codeVerifierStorageKeyName = config.storageKeyPrefix + codeVerifierStorageKey
-  const codeVerifier = storage.getItem(codeVerifierStorageKeyName)
+  const state = urlParams.get('state')
 
   if (!authCode) {
     throw Error("Parameter 'code' not found in URL. \nHas authentication taken place?")
   }
-  if (!codeVerifier) {
+  if (!state) {
+    throw Error("Parameter 'state' not found in URL. \nHas authentication taken place?")
+  }
+
+  // Retrieve transaction data using state-scoped key
+  const transactionKey = `${config.storageKeyPrefix}${transactionStorageKey}-${state}`
+  const transactionData = storage.getItem(transactionKey)
+  
+  if (!transactionData) {
+    console.warn(`[react-oauth2-code-pkce] No transaction found for state=${state}. Available keys:`, 
+      Object.keys(storage).filter(k => k.includes(transactionStorageKey)))
     throw Error("Can't get tokens without the CodeVerifier. \nHas authentication taken place?")
   }
+
+  let transaction: OAuthTransaction
+  try {
+    transaction = JSON.parse(transactionData)
+  } catch (error) {
+    console.error(`[react-oauth2-code-pkce] Failed to parse transaction data for state=${state}:`, error)
+    throw Error("Invalid transaction data found in storage")
+  }
+
+  const { codeVerifier } = transaction
+
+  if (!codeVerifier) {
+    console.warn(`[react-oauth2-code-pkce] No code verifier found in transaction for state=${state}`)
+    throw Error("Can't get tokens without the CodeVerifier. \nHas authentication taken place?")
+  }
+
+  // Clean up the transaction data after successful retrieval
+  storage.removeItem(transactionKey)
 
   const tokenRequest: TTokenRequestWithCodeAndVerifier = {
     grant_type: 'authorization_code',
@@ -168,10 +241,33 @@ export function redirectToLogout(
 export function validateState(urlParams: URLSearchParams, storageType: TInternalConfig['storage']) {
   const storage = storageType === 'session' ? sessionStorage : localStorage
   const receivedState = urlParams.get('state')
-  const loadedState = storage.getItem(stateStorageKey)
-  if (receivedState !== loadedState) {
+  
+  if (!receivedState) {
+    throw new Error('No state parameter received from authentication server')
+  }
+
+  // Check if transaction exists for this state
+  const transactionKey = `react-oauth2-code-pkce-transaction-${receivedState}`
+  const transactionData = storage.getItem(transactionKey)
+  
+  if (!transactionData) {
+    console.warn(`[react-oauth2-code-pkce] No transaction found for state=${receivedState}. Available keys:`, 
+      Object.keys(storage).filter(k => k.includes('transaction')))
     throw new Error(
-      '"state" value received from authentication server does no match client request. Possible cross-site request forgery'
+      '"state" value received from authentication server does not match any stored transaction. Possible cross-site request forgery or expired session'
     )
+  }
+
+  // Verify the transaction contains the expected state
+  try {
+    const transaction: OAuthTransaction = JSON.parse(transactionData)
+    if (transaction.state !== receivedState) {
+      throw new Error(
+        '"state" value in transaction does not match received state. Possible data corruption'
+      )
+    }
+  } catch (error) {
+    console.error(`[react-oauth2-code-pkce] Failed to parse transaction data for state=${receivedState}:`, error)
+    throw new Error('Invalid transaction data found in storage')
   }
 }
